@@ -1225,6 +1225,12 @@ static const wchar_t* InjectResultToString(InjectResult r)
   }
 }
 
+// Upper bound for the remote LoadLibraryW thread. A normal load completes in
+// well under a second; this matches the host's own default --timeout-ms (30 s)
+// and exceeds its other bounds (5 s rundll module wait, 10 s DLL_READY_IDLE).
+// Expiry only stops the host from waiting: the load itself may still finish.
+static constexpr DWORD kRemoteLoadLibraryTimeoutMs = 30000;
+
 static InjectResult InjectDllByCreateRemoteThread(DWORD pid, const std::wstring& dllPath)
 {
   if (pid == 0 || dllPath.empty())
@@ -1305,7 +1311,29 @@ static InjectResult InjectDllByCreateRemoteThread(DWORD pid, const std::wstring&
     return InjectResult::Fail;
   }
 
-  WaitForSingleObject(hThread, INFINITE);
+  // Bounded wait on the remote LoadLibraryW thread. A target that is exiting
+  // or deadlocked while holding the loader lock blocks this thread forever;
+  // an unbounded wait would hang the host before its shutdown/input pipe
+  // servers start. On expiry the host reports the injection as failed and
+  // continues on the existing InjectResult::Fail path (it does not exit).
+  // The remote thread is NOT terminated (it may own the loader lock) and the
+  // remote path buffer is NOT freed (LoadLibraryW may still read it if the
+  // lock is released later); both are deliberately left to the target.
+  const DWORD remoteWait = WaitForSingleObject(hThread, kRemoteLoadLibraryTimeoutMs);
+  if (remoteWait != WAIT_OBJECT_0)
+  {
+    const DWORD le = (remoteWait == WAIT_TIMEOUT) ? ERROR_TIMEOUT : GetLastError();
+    if (remoteWait == WAIT_TIMEOUT)
+      HostLogAppendf(L"inject fail: injection timed out: remote LoadLibraryW did not complete within %lu ms (target exiting or loader lock held); remote thread left running, path buffer not freed",
+        (unsigned long)kRemoteLoadLibraryTimeoutMs);
+    else
+      HostLogAppendf(L"inject fail: WaitForSingleObject(remote thread) result=0x%08lX gle=%lu (0x%08lX)",
+        (unsigned long)remoteWait, (unsigned long)le, (unsigned long)le);
+    CloseHandle(hThread);
+    CloseHandle(hProcess);
+    SetLastError(le);
+    return InjectResult::Fail;
+  }
 
   DWORD remoteExit = 0;
   const BOOL haveExit = GetExitCodeThread(hThread, &remoteExit);
@@ -2510,6 +2538,10 @@ int wmain(int argc, wchar_t** argv)
     LogTargetSelected(logPath, targetPid, Basename(waitExe));
   }
 
+  // The readiness gate is best-effort by design: on timeout it logs
+  // proceeding_best_effort=1 and injection continues. Its result (an HWND) is
+  // deliberately not a precondition: it only recognises dxgi/d3d11/opengl32,
+  // so a title that never loads one of those could never pass a strict gate.
   if (!attachPidStr.empty() && waitForReady)
   {
     const std::wstring exeName = Basename(GetProcessImagePath(targetPid));
@@ -2669,6 +2701,12 @@ int wmain(int argc, wchar_t** argv)
     const int remoteOk = (injectResult == InjectResult::Success || injectResult == InjectResult::AlreadyLoaded) ? 1 : 0;
     AppendLogf(logPath, L"remote_inject_result pid=%lu ok=%d last_error=%lu ts=%llu", (unsigned long)targetPid, remoteOk, (unsigned long)injectLastError, (unsigned long long)GetTickCount64());
     HostLogAppendf(L"remote_inject_result pid=%lu ok=%d last_error=%lu ts=%llu", (unsigned long)targetPid, remoteOk, (unsigned long)injectLastError, (unsigned long long)GetTickCount64());
+
+    if (injectResult == InjectResult::Fail && injectLastError == ERROR_TIMEOUT)
+    {
+      AppendLogf(logPath, L"inject_timeout pid=%lu timeout_ms=%lu (injection timed out; continuing without confirmed injection)", (unsigned long)targetPid, (unsigned long)kRemoteLoadLibraryTimeoutMs);
+      HostLogAppendf(L"inject_timeout pid=%lu timeout_ms=%lu (injection timed out; continuing without confirmed injection)", (unsigned long)targetPid, (unsigned long)kRemoteLoadLibraryTimeoutMs);
+    }
 
     {
       wchar_t msg[256]{};
